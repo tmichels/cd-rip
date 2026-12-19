@@ -3,6 +3,7 @@ import copy
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -209,12 +210,19 @@ class MetadataTests(unittest.TestCase):
             (root / "release.json").write_text(json.dumps({"releases": [release]}))
             commands = {
                 ".venv/bin/python": f"""#!{sys.executable}
+import json
 import pathlib
 import subprocess
 import sys
 import time
-command = sys.argv[1]
-if command == "read_disc.py":
+command = pathlib.Path(sys.argv[1]).name
+if command == "set_id3_tag.py":
+    with pathlib.Path.home().joinpath("user-tag-calls").open("a") as calls:
+        calls.write(json.dumps(sys.argv[2:]) + "\\n")
+    if {scenario!r} == "tag_failure" and sys.argv[3] == "MusicBrainz Album Id":
+        print("set_id3_tag.py: schrijffout voor MusicBrainz Album Id", file=sys.stderr)
+        sys.exit(1)
+elif command == "read_disc.py":
     print(pathlib.Path("disc.json").read_text())
 elif command == "fetch_metadata.py":
     if pathlib.Path("hold_fetch").exists() and "--release-id" not in sys.argv:
@@ -252,14 +260,25 @@ ABCDETEMPDIR="$HOME/abcde-temp"
 mungealbumname() { printf '%s\\n' "$1"; }
 mungeartistname() { printf '%s\\n' "$1"; }
 checkstatus() { return 0; }
-post_encode
+if [[ "${SCENARIO:-}" == missing_disc ]]; then
+    RIP_DISC_NUMBER=
+    RIP_DISC_COUNT=
+fi
+# abcde roept de hook zonder errexit aan.
+(set +e; post_encode)
 if [[ "$EJECTCD" == y ]]; then
     eject "$CDROM"
 fi
 """,
                 "bin/eject": "#!/usr/bin/env bash\ntouch ejected\n",
                 "bin/curl": "#!/usr/bin/env bash\nexit 22\n",
-                "bin/id3v2": "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$HOME/id3v2-calls\"\n",
+                "bin/id3v2": """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$HOME/id3v2-calls"
+if [[ "${SCENARIO:-}" == tag_failure && "$3" == */01.* ]]; then
+    printf 'id3v2: schrijffout voor %s\\n' "$1" >&2
+    exit 1
+fi
+""",
             }
             for name, content in commands.items():
                 path = root / name
@@ -270,6 +289,7 @@ fi
                 **os.environ,
                 "HOME": str(root),
                 "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
+                "SCENARIO": scenario,
             }
             yield root, environment
 
@@ -290,14 +310,41 @@ fi
                 self.assertTrue((album_dir / "01. Artist - First.mp3").exists())
                 self.assertTrue((album_dir / "disc-info.json").exists())
                 self.assertTrue((album_dir / "musicbrainz.json").exists())
-                tag_calls = (root / "id3v2-calls").read_text().splitlines()
-                self.assertEqual(len(tag_calls), 2)
+                user_tag_calls = [
+                    json.loads(line)
+                    for line in (root / "user-tag-calls").read_text().splitlines()
+                ]
+                self.assertEqual(len(user_tag_calls), 4)
+                self.assertTrue(all(call[0] == str(album_dir) for call in user_tag_calls))
+                release_calls = [call for call in user_tag_calls if call[1] == "MusicBrainz Album Id"]
+                date_calls = [call for call in user_tag_calls if call[1] == "Rip Datum"]
+                self.assertEqual(len(release_calls), 1)
+                self.assertEqual(release_calls[0][2], RELEASE_ID)
+                self.assertEqual(len(date_calls), 1)
+                self.assertRegex(date_calls[0][2], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+                self.assertIn([str(album_dir), "Collectie", "JL"], user_tag_calls)
+                self.assertIn([str(album_dir), "Uitgave", "Origineel"], user_tag_calls)
+
+                tag_calls_path = root / "id3v2-calls"
+                tag_calls = tag_calls_path.read_text().splitlines() if tag_calls_path.exists() else []
+                self.assertTrue(all("--TXXX" not in call for call in tag_calls), tag_calls)
+                tpos_calls = [call for call in tag_calls if "--TPOS" in call]
                 disc_position = "2/2" if multi_disc else "1/1"
-                self.assertTrue(all(
-                    f"--TXXX MusicBrainz Album Id:{RELEASE_ID} --TPOS {disc_position} {album_dir}/"
-                    in call
-                    for call in tag_calls
-                ), tag_calls)
+                if scenario == "missing_disc":
+                    self.assertEqual(len(tpos_calls), 0)
+                    self.assertIn("TPOS kon niet worden ingesteld", result.stdout + result.stderr)
+                else:
+                    self.assertEqual(len(tpos_calls), 2)
+                    self.assertTrue(all(
+                        f"--TPOS {disc_position}" in call
+                        for call in tpos_calls
+                    ), tag_calls)
+                if scenario == "tag_failure":
+                    output = result.stdout + result.stderr
+                    self.assertIn("set_id3_tag.py: schrijffout voor MusicBrainz Album Id", output)
+                    self.assertIn("id3v2: schrijffout voor --TPOS", output)
+                    self.assertNotIn("MusicBrainz Album Id kon niet worden ingesteld", output)
+                    self.assertNotIn("TPOS kon niet worden ingesteld", output)
             if not ripped:
                 self.assertIn("De cd blijft in het station.", result.stdout + result.stderr)
 
@@ -310,6 +357,8 @@ fi
             ("mismatch", [RELEASE_ID, "1"], 1, False),
             ("ambiguous", [RELEASE_ID], 1, False),
             ("selected", [RELEASE_ID, "2"], 0, True),
+            ("missing_disc", [RELEASE_ID], 0, True),
+            ("tag_failure", [RELEASE_ID], 0, True),
         ]
         for scenario, arguments, status, ripped in scenarios:
             with self.subTest(scenario=scenario):
